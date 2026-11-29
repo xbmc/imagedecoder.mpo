@@ -10,6 +10,8 @@
 
 #include "../lib/TinyEXIF/TinyEXIF.h"
 
+#include <algorithm>
+#include <cmath>
 #include <csetjmp>
 #include <cstdlib>
 #include <iostream>
@@ -204,53 +206,83 @@ bool MPOPicture::Decode(uint8_t* pixels,
     return false;
   }
 
-  const int targetH = 1080;
-  const int eyeTargetW = 960;
+  // Render full-resolution requests as 3D Half-SBS, and smaller thumbnail
+  // requests as a single 2D image using the primary (left) eye.
+  const bool isThumbnail = (width < m_width || height < m_height);
+  const unsigned int minWidth = isThumbnail ? 1 : 2;
 
-  // Fix #2: Fill background with OPAQUE black (Alpha = 0xFF)
-  uint32_t* bgPixels = reinterpret_cast<uint32_t*>(pixels);
-  const size_t totalPixels = pixelBufferSize / sizeof(uint32_t);
-  for (size_t i = 0; i < totalPixels; ++i)
+  if (!pixels || width < minWidth || height < 1 || pitch < width * 4 ||
+      pixelBufferSize < static_cast<size_t>(height) * pitch)
   {
-    bgPixels[i] = 0xFF000000;
+    kodi::Log(ADDON_LOG_ERROR,
+              "%s: Invalid destination buffer (size=%zu, width=%u, height=%u, pitch=%u)",
+              __func__, pixelBufferSize, width, height, pitch);
+    return false;
   }
 
-  // Fix #1: Force RGB output mode to avoid CMYK 4-component overflow
+  const size_t maxImages = isThumbnail ? 1 : 2;
+  const int targetH = static_cast<int>(height);
+  const int quadrantW = isThumbnail ? static_cast<int>(width) : static_cast<int>(width / 2);
+
+  // Fill destination buffer with opaque black (BGRA = 0xFF000000)
+  for (unsigned int y = 0; y < height; ++y)
+  {
+    uint32_t* rowPixels = reinterpret_cast<uint32_t*>(pixels + static_cast<size_t>(y) * pitch);
+    for (unsigned int x = 0; x < width; ++x)
+    {
+      rowPixels[x] = 0xFF000000;
+    }
+  }
+
   m_mpoinfo.cinfo.cinfo.out_color_space = JCS_RGB;
 
-  size_t image = 0;
-  while (image < m_images && image < 2)
-  {
-    if (setjmp(s_jpegEscape))
-      return false;
+  // Volatile ensures pointer state survives setjmp/longjmp across optimization levels
+  uint8_t* volatile eyeBuffer = nullptr;
 
+  if (setjmp(s_jpegEscape))
+  {
+    if (eyeBuffer)
+      std::free(eyeBuffer);
+    return false;
+  }
+
+  size_t image = 0;
+  while (image < m_images && image < maxImages)
+  {
     mpo_start_decompress(&m_mpoinfo);
 
-    const int srcW = m_mpoinfo.cinfo.cinfo.output_width;
-    const int srcH = m_mpoinfo.cinfo.cinfo.output_height;
+    const int srcW = static_cast<int>(m_mpoinfo.cinfo.cinfo.output_width);
+    const int srcH = static_cast<int>(m_mpoinfo.cinfo.cinfo.output_height);
+    const int components = m_mpoinfo.cinfo.cinfo.output_components;
 
-    if (srcW <= 0 || srcH <= 0)
+    // Validate 3-component RGB output for every eye, since mpo_start_decompress()
+    // re-reads the JPEG header for subsequent images and may reset out_color_space.
+    if (srcW <= 0 || srcH <= 0 || srcW > 16384 || srcH > 16384 || components != 3 ||
+        m_mpoinfo.cinfo.cinfo.out_color_space != JCS_RGB)
     {
-      mpo_finish_decompress(&m_mpoinfo);
+      kodi::Log(ADDON_LOG_ERROR, "%s: Unsupported eye dimensions or color format (%dx%d, %d)",
+                __func__, srcW, srcH, components);
+      jpeg_abort_decompress(&m_mpoinfo.cinfo.cinfo);
       return false;
     }
 
-    // Fix #3: Use malloc/free to remain safe with longjmp (no vector destructor skip)
-    uint8_t* eyeBuffer = static_cast<uint8_t*>(std::malloc(static_cast<size_t>(srcW) * srcH * 3));
-    if (!eyeBuffer)
+    uint8_t* rawBuffer = static_cast<uint8_t*>(std::malloc(static_cast<size_t>(srcW) * srcH * 3));
+    if (!rawBuffer)
     {
-      mpo_finish_decompress(&m_mpoinfo);
+      jpeg_abort_decompress(&m_mpoinfo.cinfo.cinfo);
       return false;
     }
+    eyeBuffer = rawBuffer;
 
     int lines = 0;
     while (lines < srcH)
     {
-      JSAMPROW row_pointer = eyeBuffer + (lines * srcW * 3);
+      JSAMPROW row_pointer = rawBuffer + (static_cast<size_t>(lines) * srcW * 3);
       if (mpo_read_scanlines(&m_mpoinfo, &row_pointer, 1) != 1)
       {
-        std::free(eyeBuffer);
-        mpo_finish_decompress(&m_mpoinfo);
+        eyeBuffer = nullptr;
+        std::free(rawBuffer);
+        jpeg_abort_decompress(&m_mpoinfo.cinfo.cinfo);
         return false;
       }
       lines++;
@@ -258,30 +290,48 @@ bool MPOPicture::Decode(uint8_t* pixels,
 
     mpo_finish_decompress(&m_mpoinfo);
 
-    const float xRatio = static_cast<float>(srcW) / static_cast<float>(eyeTargetW);
-    const float yRatio = static_cast<float>(srcH) / static_cast<float>(targetH);
-    const int xOffset = (image == 0) ? 0 : eyeTargetW;
+    // Preserve original aspect ratio. In Half-SBS mode, the display stretches
+    // each quadrant horizontally by 2x, so effective 2D width is quadrantW * 2.
+    const float effective2DW = isThumbnail ? static_cast<float>(quadrantW)
+                                           : static_cast<float>(quadrantW) * 2.0f;
+    const float effective2DH = static_cast<float>(targetH);
+    const float scale = std::min(effective2DW / static_cast<float>(srcW),
+                                 effective2DH / static_cast<float>(srcH));
 
-    for (int dy = 0; dy < targetH; ++dy)
+    const float halfSbsFactor = isThumbnail ? 1.0f : 0.5f;
+    const int scaledW = std::max(1, std::min(quadrantW,
+                                 static_cast<int>(std::lround(srcW * scale * halfSbsFactor))));
+    const int scaledH = std::max(1, std::min(targetH,
+                                 static_cast<int>(std::lround(srcH * scale))));
+
+    const int quadrantX = (image == 0) ? 0 : quadrantW;
+    const int offsetX = quadrantX + (quadrantW - scaledW) / 2;
+    const int offsetY = (targetH - scaledH) / 2;
+
+    const float xRatio = static_cast<float>(srcW) / static_cast<float>(scaledW);
+    const float yRatio = static_cast<float>(srcH) / static_cast<float>(scaledH);
+
+    for (int dy = 0; dy < scaledH; ++dy)
     {
       float srcY = dy * yRatio;
       int y0 = static_cast<int>(srcY);
       int y1 = (y0 + 1 < srcH) ? y0 + 1 : y0;
       float yDiff = srcY - y0;
 
-      uint8_t* dstRow = pixels + dy * pitch + xOffset * 4;
+      uint8_t* dstRow = pixels + static_cast<size_t>(offsetY + dy) * pitch +
+                        static_cast<size_t>(offsetX) * 4;
 
-      for (int dx = 0; dx < eyeTargetW; ++dx)
+      for (int dx = 0; dx < scaledW; ++dx)
       {
         float srcX = dx * xRatio;
         int x0 = static_cast<int>(srcX);
         int x1 = (x0 + 1 < srcW) ? x0 + 1 : x0;
         float xDiff = srcX - x0;
 
-        const uint8_t* p00 = eyeBuffer + (y0 * srcW + x0) * 3;
-        const uint8_t* p10 = eyeBuffer + (y0 * srcW + x1) * 3;
-        const uint8_t* p01 = eyeBuffer + (y1 * srcW + x0) * 3;
-        const uint8_t* p11 = eyeBuffer + (y1 * srcW + x1) * 3;
+        const uint8_t* p00 = rawBuffer + (static_cast<size_t>(y0) * srcW + x0) * 3;
+        const uint8_t* p10 = rawBuffer + (static_cast<size_t>(y0) * srcW + x1) * 3;
+        const uint8_t* p01 = rawBuffer + (static_cast<size_t>(y1) * srcW + x0) * 3;
+        const uint8_t* p11 = rawBuffer + (static_cast<size_t>(y1) * srcW + x1) * 3;
 
         for (int c = 0; c < 3; ++c)
         {
@@ -295,7 +345,8 @@ bool MPOPicture::Decode(uint8_t* pixels,
       }
     }
 
-    std::free(eyeBuffer);
+    eyeBuffer = nullptr;
+    std::free(rawBuffer);
     ++image;
   }
 
