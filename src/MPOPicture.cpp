@@ -10,7 +10,10 @@
 
 #include "../lib/TinyEXIF/TinyEXIF.h"
 
+#include <algorithm>
+#include <cmath>
 #include <csetjmp>
+#include <cstdlib>
 #include <iostream>
 #include <kodi/Filesystem.h>
 
@@ -182,8 +185,9 @@ bool MPOPicture::LoadImageFromMemory(const std::string& mimetype,
   }
   m_allocated = true;
   m_images = mpo_get_number_images(&m_mpoinfo);
-  m_width = width = m_mpoinfo.cinfo.cinfo.image_width * m_images;
-  m_height = height = m_mpoinfo.cinfo.cinfo.image_height;
+
+  m_width = width = 1920;
+  m_height = height = 1080;
 
   return true;
 }
@@ -195,8 +199,6 @@ bool MPOPicture::Decode(uint8_t* pixels,
                         unsigned int pitch,
                         ADDON_IMG_FMT format)
 {
-  // The copy loop below writes B,G,R and only fills the fourth byte for
-  // A8R8G8B8, so that is the only format implemented here.
   if (format != ADDON_IMG_FMT_A8R8G8B8)
   {
     kodi::Log(ADDON_LOG_ERROR, "%s: Unsupported target format (%d)", __func__,
@@ -204,52 +206,147 @@ bool MPOPicture::Decode(uint8_t* pixels,
     return false;
   }
 
-  if (setjmp(s_jpegEscape))
+  // Render full-resolution requests as 3D Half-SBS, and smaller thumbnail
+  // requests as a single 2D image using the primary (left) eye.
+  const bool isThumbnail = (width < m_width || height < m_height);
+  const unsigned int minWidth = isThumbnail ? 1 : 2;
+
+  if (!pixels || width < minWidth || height < 1 || pitch < width * 4 ||
+      pixelBufferSize < static_cast<size_t>(height) * pitch)
+  {
+    kodi::Log(ADDON_LOG_ERROR,
+              "%s: Invalid destination buffer (size=%zu, width=%u, height=%u, pitch=%u)",
+              __func__, pixelBufferSize, width, height, pitch);
     return false;
+  }
+
+  const size_t maxImages = isThumbnail ? 1 : 2;
+  const int targetH = static_cast<int>(height);
+  const int quadrantW = isThumbnail ? static_cast<int>(width) : static_cast<int>(width / 2);
+
+  // Fill destination buffer with opaque black (BGRA = 0xFF000000)
+  for (unsigned int y = 0; y < height; ++y)
+  {
+    uint32_t* rowPixels = reinterpret_cast<uint32_t*>(pixels + static_cast<size_t>(y) * pitch);
+    for (unsigned int x = 0; x < width; ++x)
+    {
+      rowPixels[x] = 0xFF000000;
+    }
+  }
+
+  m_mpoinfo.cinfo.cinfo.out_color_space = JCS_RGB;
+
+  // Volatile ensures pointer state survives setjmp/longjmp across optimization levels
+  uint8_t* volatile eyeBuffer = nullptr;
+
+  if (setjmp(s_jpegEscape))
+  {
+    if (eyeBuffer)
+      std::free(eyeBuffer);
+    return false;
+  }
 
   size_t image = 0;
-  while (image < m_images)
+  while (image < m_images && image < maxImages)
   {
     mpo_start_decompress(&m_mpoinfo);
-    JSAMPARRAY buffer;
-    int row_stride = m_mpoinfo.cinfo.cinfo.output_width * m_mpoinfo.cinfo.cinfo.output_components;
 
-    // Mirrors the destination offset in the loop below exactly - the integer
-    // division must be applied in the same order or an odd m_width
-    // underestimates the reach for images after the first.
-    const size_t tileOffset = image * m_width / 2 * 4;
-    if (m_height == 0 || row_stride <= 0 ||
-        static_cast<size_t>(m_height - 1) * pitch + tileOffset +
-                static_cast<size_t>(row_stride / 3) * 4 >
-            pixelBufferSize)
+    const int srcW = static_cast<int>(m_mpoinfo.cinfo.cinfo.output_width);
+    const int srcH = static_cast<int>(m_mpoinfo.cinfo.cinfo.output_height);
+    const int components = m_mpoinfo.cinfo.cinfo.output_components;
+
+    // Validate 3-component RGB output for every eye, since mpo_start_decompress()
+    // re-reads the JPEG header for subsequent images and may reset out_color_space.
+    if (srcW <= 0 || srcH <= 0 || srcW > 16384 || srcH > 16384 || components != 3 ||
+        m_mpoinfo.cinfo.cinfo.out_color_space != JCS_RGB)
     {
-      kodi::Log(ADDON_LOG_ERROR, "%s: Output buffer too small for image %zu of %ux%u at pitch %u",
-                __func__, image, m_width, m_height, pitch);
-      mpo_finish_decompress(&m_mpoinfo);
+      kodi::Log(ADDON_LOG_ERROR, "%s: Unsupported eye dimensions or color format (%dx%d, %d)",
+                __func__, srcW, srcH, components);
+      jpeg_abort_decompress(&m_mpoinfo.cinfo.cinfo);
       return false;
     }
 
-    size_t lines = 0;
-    while (lines < m_height)
+    uint8_t* rawBuffer = static_cast<uint8_t*>(std::malloc(static_cast<size_t>(srcW) * srcH * 3));
+    if (!rawBuffer)
     {
-      buffer = (*m_mpoinfo.cinfo.cinfo.mem->alloc_sarray)((j_common_ptr)&m_mpoinfo.cinfo,
-                                                          JPOOL_IMAGE, row_stride, m_height);
-      size_t nl = mpo_read_scanlines(&m_mpoinfo, buffer, m_height - lines);
-      for (size_t line = 0; line < nl; ++line)
-      {
-        unsigned char* dst = pixels + (line + lines) * pitch + image * m_width / 2 * 4;
-        for (size_t i = 0; i < row_stride; i += 3)
-        {
-          *dst++ = buffer[line][i + 2];
-          *dst++ = buffer[line][i + 1];
-          *dst++ = buffer[line][i];
-          if (format == ADDON_IMG_FMT_A8R8G8B8)
-            *dst++ = 0xff;
-        }
-      }
-      lines += nl;
+      jpeg_abort_decompress(&m_mpoinfo.cinfo.cinfo);
+      return false;
     }
+    eyeBuffer = rawBuffer;
+
+    int lines = 0;
+    while (lines < srcH)
+    {
+      JSAMPROW row_pointer = rawBuffer + (static_cast<size_t>(lines) * srcW * 3);
+      if (mpo_read_scanlines(&m_mpoinfo, &row_pointer, 1) != 1)
+      {
+        eyeBuffer = nullptr;
+        std::free(rawBuffer);
+        jpeg_abort_decompress(&m_mpoinfo.cinfo.cinfo);
+        return false;
+      }
+      lines++;
+    }
+
     mpo_finish_decompress(&m_mpoinfo);
+
+    // Preserve original aspect ratio. In Half-SBS mode, the display stretches
+    // each quadrant horizontally by 2x, so effective 2D width is quadrantW * 2.
+    const float effective2DW = isThumbnail ? static_cast<float>(quadrantW)
+                                           : static_cast<float>(quadrantW) * 2.0f;
+    const float effective2DH = static_cast<float>(targetH);
+    const float scale = std::min(effective2DW / static_cast<float>(srcW),
+                                 effective2DH / static_cast<float>(srcH));
+
+    const float halfSbsFactor = isThumbnail ? 1.0f : 0.5f;
+    const int scaledW = std::max(1, std::min(quadrantW,
+                                 static_cast<int>(std::lround(srcW * scale * halfSbsFactor))));
+    const int scaledH = std::max(1, std::min(targetH,
+                                 static_cast<int>(std::lround(srcH * scale))));
+
+    const int quadrantX = (image == 0) ? 0 : quadrantW;
+    const int offsetX = quadrantX + (quadrantW - scaledW) / 2;
+    const int offsetY = (targetH - scaledH) / 2;
+
+    const float xRatio = static_cast<float>(srcW) / static_cast<float>(scaledW);
+    const float yRatio = static_cast<float>(srcH) / static_cast<float>(scaledH);
+
+    for (int dy = 0; dy < scaledH; ++dy)
+    {
+      float srcY = dy * yRatio;
+      int y0 = static_cast<int>(srcY);
+      int y1 = (y0 + 1 < srcH) ? y0 + 1 : y0;
+      float yDiff = srcY - y0;
+
+      uint8_t* dstRow = pixels + static_cast<size_t>(offsetY + dy) * pitch +
+                        static_cast<size_t>(offsetX) * 4;
+
+      for (int dx = 0; dx < scaledW; ++dx)
+      {
+        float srcX = dx * xRatio;
+        int x0 = static_cast<int>(srcX);
+        int x1 = (x0 + 1 < srcW) ? x0 + 1 : x0;
+        float xDiff = srcX - x0;
+
+        const uint8_t* p00 = rawBuffer + (static_cast<size_t>(y0) * srcW + x0) * 3;
+        const uint8_t* p10 = rawBuffer + (static_cast<size_t>(y0) * srcW + x1) * 3;
+        const uint8_t* p01 = rawBuffer + (static_cast<size_t>(y1) * srcW + x0) * 3;
+        const uint8_t* p11 = rawBuffer + (static_cast<size_t>(y1) * srcW + x1) * 3;
+
+        for (int c = 0; c < 3; ++c)
+        {
+          float top = p00[c] * (1.0f - xDiff) + p10[c] * xDiff;
+          float bottom = p01[c] * (1.0f - xDiff) + p11[c] * xDiff;
+          float val = top * (1.0f - yDiff) + bottom * yDiff;
+
+          dstRow[dx * 4 + (2 - c)] = static_cast<uint8_t>(val);
+        }
+        dstRow[dx * 4 + 3] = 0xFF;
+      }
+    }
+
+    eyeBuffer = nullptr;
+    std::free(rawBuffer);
     ++image;
   }
 
