@@ -206,12 +206,7 @@ bool MPOPicture::Decode(uint8_t* pixels,
     return false;
   }
 
-  // Render full-resolution requests as 3D Half-SBS, and smaller thumbnail
-  // requests as a single 2D image using the primary (left) eye.
-  const bool isThumbnail = (width < m_width || height < m_height);
-  const unsigned int minWidth = isThumbnail ? 1 : 2;
-
-  if (!pixels || width < minWidth || height < 1 || pitch < width * 4 ||
+  if (!pixels || width < 2 || height < 1 || pitch < width * 4 ||
       pixelBufferSize < static_cast<size_t>(height) * pitch)
   {
     kodi::Log(ADDON_LOG_ERROR,
@@ -220,9 +215,8 @@ bool MPOPicture::Decode(uint8_t* pixels,
     return false;
   }
 
-  const size_t maxImages = isThumbnail ? 1 : 2;
   const int targetH = static_cast<int>(height);
-  const int quadrantW = isThumbnail ? static_cast<int>(width) : static_cast<int>(width / 2);
+  const int quadrantW = static_cast<int>(width / 2);
 
   // Fill destination buffer with opaque black (BGRA = 0xFF000000)
   for (unsigned int y = 0; y < height; ++y)
@@ -247,7 +241,7 @@ bool MPOPicture::Decode(uint8_t* pixels,
   }
 
   size_t image = 0;
-  while (image < m_images && image < maxImages)
+  while (image < m_images && image < 2)
   {
     mpo_start_decompress(&m_mpoinfo);
 
@@ -292,15 +286,13 @@ bool MPOPicture::Decode(uint8_t* pixels,
 
     // Preserve original aspect ratio. In Half-SBS mode, the display stretches
     // each quadrant horizontally by 2x, so effective 2D width is quadrantW * 2.
-    const float effective2DW = isThumbnail ? static_cast<float>(quadrantW)
-                                           : static_cast<float>(quadrantW) * 2.0f;
+    const float effective2DW = static_cast<float>(quadrantW) * 2.0f;
     const float effective2DH = static_cast<float>(targetH);
     const float scale = std::min(effective2DW / static_cast<float>(srcW),
                                  effective2DH / static_cast<float>(srcH));
 
-    const float halfSbsFactor = isThumbnail ? 1.0f : 0.5f;
     const int scaledW = std::max(1, std::min(quadrantW,
-                                 static_cast<int>(std::lround(srcW * scale * halfSbsFactor))));
+                                 static_cast<int>(std::lround(srcW * scale * 0.5f))));
     const int scaledH = std::max(1, std::min(targetH,
                                  static_cast<int>(std::lround(srcH * scale))));
 
